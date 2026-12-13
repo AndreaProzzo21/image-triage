@@ -91,6 +91,7 @@ def main():
 
     totals = {s: 0 for s in SEV_ORDER}      # conteggi su TUTTE le vulnerabilità
     totals_by_class = {}
+    fixable = {k: 0 for k in SEV_ORDER}     # quante hanno un fix disponibile
     vulns, seen = [], set()
 
     for res in raw.get("Results") or []:
@@ -99,6 +100,8 @@ def main():
             sev = v.get("Severity", "UNKNOWN")
             totals[sev] = totals.get(sev, 0) + 1
             totals_by_class[cls] = totals_by_class.get(cls, 0) + 1
+            if v.get("FixedVersion"):
+                fixable[sev] = fixable.get(sev, 0) + 1
             layer_idx = layer_map.get((v.get("Layer") or {}).get("DiffID"))
             if layer_idx is not None:
                 layers[layer_idx]["vulns_total"] += 1
@@ -143,6 +146,7 @@ def main():
             "filters": {"min_severity": args.min_severity, "only_fixed": only_fixed},
             "totals_all": totals,
             "totals_by_class": totals_by_class,
+            "totals_fixable": fixable,
             "reported": len(vulns),
         },
         "image_info": image_context(raw, len(layers)),

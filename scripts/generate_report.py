@@ -27,7 +27,8 @@ I18N = {
         desc="Description", origin="Origin", os_short="OS", lib_short="Library",
         none_found="No vulnerabilities match the applied filters 🎉",
         risk_levels=dict(CRITICAL="CRITICAL", HIGH="HIGH", MEDIUM="MEDIUM", LOW="LOW", UNKNOWN="N/A"),
-        summary_scan="Scan of", ai_risk="Risk (AI)",
+        summary_scan="Scan of", ai_risk="Risk (AI)", fixable="fixable",
+        badges_note="Counts refer to the whole scan, before filters; in brackets, how many have a fix available.",
         summary_artifact="The full HTML report is in the run artifacts.",
         err_title="Scan failed", err_logs="Open the workflow run",
         err_stage=dict(trivy="Trivy scan", filter="Data filtering", report="Report generation"),
@@ -43,7 +44,8 @@ I18N = {
         desc="Descripción", origin="Origen", os_short="SO", lib_short="Librería",
         none_found="Ninguna vulnerabilidad coincide con los filtros aplicados 🎉",
         risk_levels=dict(CRITICAL="CRÍTICO", HIGH="ALTO", MEDIUM="MEDIO", LOW="BAJO", UNKNOWN="N/D"),
-        summary_scan="Escaneo de", ai_risk="Riesgo (IA)",
+        summary_scan="Escaneo de", ai_risk="Riesgo (IA)", fixable="con corrección",
+        badges_note="Los recuentos se refieren a todo el escaneo, antes de filtrar; entre paréntesis, cuántas tienen corrección disponible.",
         summary_artifact="El informe HTML completo está en los artefactos de la ejecución.",
         err_title="Escaneo fallido", err_logs="Abrir la ejecución del workflow",
         err_stage=dict(trivy="Escaneo con Trivy", filter="Filtrado de datos", report="Generación del informe"),
@@ -59,7 +61,8 @@ I18N = {
         desc="Descrizione", origin="Origine", os_short="OS", lib_short="Libreria",
         none_found="Nessuna vulnerabilità con i filtri applicati 🎉",
         risk_levels=dict(CRITICAL="CRITICO", HIGH="ALTO", MEDIUM="MEDIO", LOW="BASSO", UNKNOWN="N/D"),
-        summary_scan="Scansione di", ai_risk="Rischio (AI)",
+        summary_scan="Scansione di", ai_risk="Rischio (AI)", fixable="con fix",
+        badges_note="I conteggi si riferiscono all'intera scansione, prima dei filtri; tra parentesi quante hanno un fix disponibile.",
         summary_artifact="Il report HTML completo è negli artifact del run.",
         err_title="Scansione fallita", err_logs="Apri il run del workflow",
         err_stage=dict(trivy="Scansione Trivy", filter="Filtraggio dati", report="Generazione report"),
@@ -84,6 +87,11 @@ How to read the data:
   "type" (debian, alpine, npm, jar...), "status" (e.g. affected, fixed, will_not_fix, end_of_life),
   "layer" (index into "layers") and, for libraries, "pkg_path".
 - "omitted" is the number of reported vulnerabilities not included in the list.
+- IMPORTANT: meta.totals_all counts ALL vulnerabilities found, BEFORE the filters; meta.totals_fixable counts
+  those with a fixed version available. "reported" and the "vulnerabilities" list contain ONLY the ones that passed
+  the filters. Never present the totals as if they were the filtered list. When totals_all is much larger than
+  totals_fixable, say clearly that the remaining ones have no fix yet, so rebuilding or updating the base image
+  cannot solve them today; do not recommend a base-image update as the fix for vulnerabilities that have no fix.
 
 Return a JSON object with exactly these keys:
 - "risk_level": one of "CRITICAL", "HIGH", "MEDIUM", "LOW" (always these English codes)
@@ -103,7 +111,7 @@ class LLMError(Exception):
 def build_payload(data):
     keep = ("id", "pkg", "installed", "fixed", "severity", "title", "class", "type", "status", "layer", "pkg_path")
     vulns = data["vulnerabilities"]
-    meta = {k: data["meta"].get(k) for k in ("image", "filters", "totals_all", "totals_by_class", "reported")}
+    meta = {k: data["meta"].get(k) for k in ("image", "filters", "totals_all", "totals_fixable", "totals_by_class", "reported")}
     return {
         "meta": meta,
         "image_info": data.get("image_info", {}),
@@ -247,8 +255,13 @@ def render_ai(ai, t, reason=""):
 
 def render_html(data, ai, lang, reason=""):
     t, m = I18N[lang], data["meta"]
+    fixable = m.get("totals_fixable")
+
+    def fx(s):
+        return f' ({fixable.get(s, 0)} {t["fixable"]})' if fixable else ""
+
     badges = "".join(
-        f'<span class="badge" style="background:{SEV_COLORS[s]}">{t["risk_levels"][s]}: {m["totals_all"].get(s, 0)}</span>'
+        f'<span class="badge" style="background:{SEV_COLORS[s]}">{t["risk_levels"][s]}: {m["totals_all"].get(s, 0)}{fx(s)}</span>'
         for s in RISK_LEVELS)
     origin = {"os-pkgs": t["os_short"], "lang-pkgs": t["lib_short"]}
     rows = []
@@ -267,6 +280,7 @@ def render_html(data, ai, lang, reason=""):
 <p class="muted">{t['scanned']}: {esc(m['scanned_at'])} · OS: {esc(os_info.get('Family', ''))} {esc(os_info.get('Name', ''))}
  · {t['filter_label']}: ≥ {esc(t['risk_levels'].get(f['min_severity'], f['min_severity']))}{', ' + t['only_fixed'] if f['only_fixed'] else ''}</p>
 <p>{badges}</p>
+<p class="muted">{t['badges_note']}</p>
 {render_ai(ai, t, reason)}
 <h2>{t['vulns']} ({m['reported']})</h2>
 <div class="wrap"><table><thead><tr><th>{t['sev']}</th><th>CVE</th><th>{t['pkg']}</th><th>{t['origin']}</th>
