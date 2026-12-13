@@ -77,7 +77,7 @@ jobs:
       - name: Generate report (LLM + HTML)
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          LLM_MODEL: ${{ vars.LLM_MODEL || 'claude-sonnet-5-5' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || 'gemini-3.5-flash-lite' }}
         run: python scripts/generate_report.py --input filtered.json --output report.html --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifacts

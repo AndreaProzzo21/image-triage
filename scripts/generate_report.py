@@ -5,10 +5,12 @@ import html
 import json
 import os
 import re
+import time
 
 import requests
 
-API_URL = "https://api.anthropic.com/v1/messages"
+API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MAX_VULNS_TO_LLM = 60          # tiene il prompt compatto
 SEV_COLORS = {"CRITICAL": "#b71c1c", "HIGH": "#e65100", "MEDIUM": "#f9a825",
               "LOW": "#2e7d32", "UNKNOWN": "#616161"}
@@ -44,21 +46,27 @@ def call_llm(data: dict) -> dict:
         ],
         "omitted": max(0, len(data["vulnerabilities"]) - MAX_VULNS_TO_LLM),
     }
-    resp = requests.post(
-        API_URL,
-        headers={"x-api-key": key, "anthropic-version": "2023-06-01",
-                 "content-type": "application/json"},
-        json={
-            "model": os.environ.get("LLM_MODEL", "claude-sonnet-5-5"),
-            "max_tokens": 2000,
-            "system": SYSTEM_PROMPT,
-            "messages": [{"role": "user",
-                          "content": USER_TEMPLATE.format(data=json.dumps(compact, ensure_ascii=False))}],
-        },
-        timeout=90,
-    )
+    model = os.environ.get("LLM_MODEL") or DEFAULT_MODEL
+    body = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [
+            {"text": USER_TEMPLATE.format(data=json.dumps(compact, ensure_ascii=False))}]}],
+        "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 4000},
+    }
+    resp = None
+    for attempt in range(3):  # il free tier ha rate limit: riprova su 429/5xx
+        resp = requests.post(
+            API_URL.format(model=model),
+            headers={"x-goog-api-key": key, "content-type": "application/json"},
+            json=body,
+            timeout=120,
+        )
+        if resp.status_code not in (429, 500, 503):
+            break
+        time.sleep(15 * (attempt + 1))
     resp.raise_for_status()
-    text = "".join(b.get("text", "") for b in resp.json()["content"] if b.get("type") == "text")
+    parts = resp.json()["candidates"][0]["content"]["parts"]
+    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
     return json.loads(text)
 
