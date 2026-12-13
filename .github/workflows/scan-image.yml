@@ -49,7 +49,7 @@ jobs:
           echo "TARGET=${IMAGE}:${TAG}" >> "$GITHUB_ENV"
 
       - name: Run Trivy
-        uses: aquasecurity/trivy-action@0.33.1   # verifica l'ultima release e fissa la versione
+        uses: aquasecurity/trivy-action@v0.36.0   # i tag ora hanno il prefisso "v"
         with:
           image-ref: ${{ env.TARGET }}
           format: json
