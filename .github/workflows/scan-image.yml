@@ -12,6 +12,12 @@ on:
         required: true
         default: "latest"
         type: string
+      language:
+        description: "Lingua del report"
+        required: true
+        default: "it"
+        type: choice
+        options: [it, en, es]
       min_severity:
         description: "Severità minima da includere nel report"
         required: true
@@ -35,6 +41,7 @@ jobs:
       # Gli input passano da env: evita injection nei comandi shell
       IMAGE: ${{ inputs.image }}
       TAG: ${{ inputs.tag }}
+      LANGUAGE: ${{ inputs.language }}
       MIN_SEVERITY: ${{ inputs.min_severity }}
       ONLY_FIXED: ${{ inputs.only_fixed }}
     steps:
@@ -48,8 +55,18 @@ jobs:
           fi
           echo "TARGET=${IMAGE}:${TAG}" >> "$GITHUB_ENV"
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install deps
+        run: pip install -r requirements.txt
+
       - name: Run Trivy
-        uses: aquasecurity/trivy-action@v0.36.0   # i tag ora hanno il prefisso "v"
+        id: trivy
+        uses: aquasecurity/trivy-action@v0.36.0   # i tag hanno il prefisso "v"
         with:
           image-ref: ${{ env.TARGET }}
           format: json
@@ -57,15 +74,14 @@ jobs:
           severity: CRITICAL,HIGH,MEDIUM,LOW
           vuln-type: os,library
           exit-code: "0"        # il report serve anche se ci sono vulnerabilità
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install deps
-        run: pip install requests
+          cache: "true"         # cache del DB delle vulnerabilità (default dell'action, reso esplicito)
+        # Se vedi errori di rate limit sul download del DB (ghcr.io), decommenta:
+        # env:
+        #   TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2
+        #   TRIVY_JAVA_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-java-db:1,ghcr.io/aquasecurity/trivy-java-db:1
 
       - name: Filter Trivy output
+        id: filter
         run: |
           python scripts/filter_trivy.py \
             --input trivy-raw.json \
@@ -75,10 +91,33 @@ jobs:
             --only-fixed "$ONLY_FIXED"
 
       - name: Generate report (LLM + HTML)
+        id: report
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: ${{ vars.LLM_MODEL || 'gemini-3.5-flash-lite' }}
-        run: python scripts/generate_report.py --input filtered.json --output report.html --summary "$GITHUB_STEP_SUMMARY"
+        run: |
+          python scripts/generate_report.py \
+            --input filtered.json \
+            --output report.html \
+            --lang "$LANGUAGE" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      # Se uno step sopra fallisce, produce comunque un report.html che spiega dove si è rotto
+      - name: Error report
+        if: failure() && hashFiles('report.html') == ''
+        env:
+          TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+          FILTER_OUTCOME: ${{ steps.filter.outcome }}
+        run: |
+          STAGE=report
+          [ "$FILTER_OUTCOME" = "failure" ] && STAGE=filter
+          [ "$TRIVY_OUTCOME" = "failure" ] && STAGE=trivy
+          python scripts/generate_report.py \
+            --error-stage "$STAGE" \
+            --image "${TARGET:-${IMAGE}:${TAG}}" \
+            --lang "$LANGUAGE" \
+            --output report.html \
+            --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifacts
         if: always()
@@ -89,4 +128,5 @@ jobs:
             report.html
             filtered.json
             trivy-raw.json
+          if-no-files-found: warn
           retention-days: 30
