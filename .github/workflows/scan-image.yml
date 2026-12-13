@@ -1,0 +1,92 @@
+name: Scan image (Trivy + LLM report)
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Nome immagine (es. nginx, library/nginx, ghcr.io/org/app)"
+        required: true
+        type: string
+      tag:
+        description: "Tag immagine (es. latest, 1.27.3)"
+        required: true
+        default: "latest"
+        type: string
+      min_severity:
+        description: "Severità minima da includere nel report"
+        required: true
+        default: "HIGH"
+        type: choice
+        options: [CRITICAL, HIGH, MEDIUM, LOW]
+      only_fixed:
+        description: "Includi solo vulnerabilità con fix disponibile"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Gli input passano da env: evita injection nei comandi shell
+      IMAGE: ${{ inputs.image }}
+      TAG: ${{ inputs.tag }}
+      MIN_SEVERITY: ${{ inputs.min_severity }}
+      ONLY_FIXED: ${{ inputs.only_fixed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs
+        run: |
+          if ! [[ "$IMAGE" =~ ^[a-zA-Z0-9._/:-]+$ ]] || ! [[ "$TAG" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "::error::image o tag contengono caratteri non validi"
+            exit 1
+          fi
+          echo "TARGET=${IMAGE}:${TAG}" >> "$GITHUB_ENV"
+
+      - name: Run Trivy
+        uses: aquasecurity/trivy-action@0.33.1   # verifica l'ultima release e fissa la versione
+        with:
+          image-ref: ${{ env.TARGET }}
+          format: json
+          output: trivy-raw.json
+          severity: CRITICAL,HIGH,MEDIUM,LOW
+          vuln-type: os,library
+          exit-code: "0"        # il report serve anche se ci sono vulnerabilità
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: pip install requests
+
+      - name: Filter Trivy output
+        run: |
+          python scripts/filter_trivy.py \
+            --input trivy-raw.json \
+            --output filtered.json \
+            --target "$TARGET" \
+            --min-severity "$MIN_SEVERITY" \
+            --only-fixed "$ONLY_FIXED"
+
+      - name: Generate report (LLM + HTML)
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || 'claude-sonnet-5-5' }}
+        run: python scripts/generate_report.py --input filtered.json --output report.html --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report-${{ github.run_id }}
+          path: |
+            report.html
+            filtered.json
+            trivy-raw.json
+          retention-days: 30
