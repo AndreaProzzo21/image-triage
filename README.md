@@ -118,7 +118,7 @@ On a public repository, workflow logs, job summaries and artifacts can be seen b
 
 1. On this repository's page, click **Use this template → Create a new repository** and choose **Private**. From the terminal:
    ```bash
-   gh repo create my-image-triage --template YOUR_USER/image-triage --private
+   gh repo create my-image-triage --template AndreaProzzo21/image-triage --private
    ```
    Forks of a public repository cannot be made private, which is why a template is used instead.
 2. In the new repository, add `LLM_API_KEY` (and optionally `LLM_MODEL`): secrets and variables are not copied over.
