@@ -18,6 +18,12 @@ on:
         default: "it"
         type: choice
         options: [it, en, es]
+      perspective:
+        description: "Prospettiva: consumer = deployo un'immagine pubblica; maintainer = l'immagine è mia"
+        required: true
+        default: "consumer"
+        type: choice
+        options: [consumer, maintainer]
       min_severity:
         description: "Severità minima da includere nel report"
         required: true
@@ -47,6 +53,7 @@ jobs:
       IMAGE: ${{ inputs.image }}
       TAG: ${{ inputs.tag }}
       LANGUAGE: ${{ inputs.language }}
+      PERSPECTIVE: ${{ inputs.perspective }}
       MIN_SEVERITY: ${{ inputs.min_severity }}
       ONLY_FIXED: ${{ inputs.only_fixed }}
       RUN_DOCKLE: ${{ inputs.run_dockle }}
@@ -124,11 +131,13 @@ jobs:
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: ${{ vars.LLM_MODEL || 'gemini-3.5-flash-lite' }}
+          LLM_API_URL: ${{ vars.LLM_API_URL }}   # opzionale: se vuota si usa l'endpoint Gemini di default
         run: |
           python scripts/generate_report.py \
             --input filtered.json \
             --output report.html \
             --lang "$LANGUAGE" \
+            --perspective "$PERSPECTIVE" \
             --summary "$GITHUB_STEP_SUMMARY"
 
       # Se uno step sopra fallisce, produce comunque un report.html che spiega dove si è rotto
