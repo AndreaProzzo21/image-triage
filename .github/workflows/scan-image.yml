@@ -1,4 +1,4 @@
-name: Scan image (Trivy + LLM report)
+name: Scan image (Trivy + Dockle + LLM report)
 
 on:
   workflow_dispatch:
@@ -29,6 +29,11 @@ on:
         required: true
         default: true
         type: boolean
+      run_dockle:
+        description: "Esegui anche Dockle (best practice CIS Docker)"
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -36,7 +41,7 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       # Gli input passano da env: evita injection nei comandi shell
       IMAGE: ${{ inputs.image }}
@@ -44,6 +49,8 @@ jobs:
       LANGUAGE: ${{ inputs.language }}
       MIN_SEVERITY: ${{ inputs.min_severity }}
       ONLY_FIXED: ${{ inputs.only_fixed }}
+      RUN_DOCKLE: ${{ inputs.run_dockle }}
+      DOCKLE_VERSION: "0.4.14"
     steps:
       - uses: actions/checkout@v4
 
@@ -64,31 +71,53 @@ jobs:
       - name: Install deps
         run: pip install -r requirements.txt
 
-      - name: Run Trivy
+      - name: Run Trivy (vulnerabilità + segreti + misconfigurazioni)
         id: trivy
         uses: aquasecurity/trivy-action@v0.36.0   # i tag hanno il prefisso "v"
         with:
           image-ref: ${{ env.TARGET }}
           format: json
           output: trivy-raw.json
+          scanners: vuln,secret,misconfig
           severity: CRITICAL,HIGH,MEDIUM,LOW
           vuln-type: os,library
           exit-code: "0"        # il report serve anche se ci sono vulnerabilità
-          cache: "true"         # cache del DB delle vulnerabilità (default dell'action, reso esplicito)
+          cache: "true"         # cache del DB delle vulnerabilità
         # Se vedi errori di rate limit sul download del DB (ghcr.io), decommenta:
         # env:
         #   TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2
         #   TRIVY_JAVA_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-java-db:1,ghcr.io/aquasecurity/trivy-java-db:1
 
-      - name: Filter Trivy output
+      # Dockle è un "di più": se fallisce il workflow NON si rompe, il report esce senza quella sezione.
+      # Controlla il log di questo step: se è rosso/arancione, Dockle non ha prodotto risultati.
+      - name: Run Dockle (best practice CIS Docker)
+        id: dockle
+        if: env.RUN_DOCKLE == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          base="https://github.com/goodwithtech/dockle/releases/download/v${DOCKLE_VERSION}"
+          file="dockle_${DOCKLE_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSL -o "$file" "$base/$file"
+          curl -fsSL -o dockle-checksums.txt "$base/dockle_${DOCKLE_VERSION}_checksums.txt"
+          grep " ${file}\$" dockle-checksums.txt | sha256sum -c -
+          tar -xzf "$file" dockle
+          docker pull "$TARGET" > /dev/null
+          # CIS-DI-0005 (Content Trust) è rumore per quasi tutti: lo escludiamo
+          ./dockle -f json -o dockle.json -i CIS-DI-0005 "$TARGET"
+
+      - name: Filter scan output
         id: filter
         run: |
+          ARGS=()
+          if [ -s dockle.json ]; then ARGS+=(--dockle dockle.json); fi
           python scripts/filter_trivy.py \
             --input trivy-raw.json \
             --output filtered.json \
             --target "$TARGET" \
             --min-severity "$MIN_SEVERITY" \
-            --only-fixed "$ONLY_FIXED"
+            --only-fixed "$ONLY_FIXED" \
+            "${ARGS[@]}"
 
       - name: Generate report (LLM + HTML)
         id: report
@@ -127,6 +156,7 @@ jobs:
           path: |
             report.html
             filtered.json
+            dockle.json
             trivy-raw.json
           if-no-files-found: warn
           retention-days: 30
