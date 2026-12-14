@@ -13,12 +13,15 @@ import sys
 import time
 from pathlib import Path
 
-API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+# Endpoint configurabile con la variabile d'ambiente LLM_API_URL; "{model}" viene sostituito col nome del modello
+DEFAULT_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MAX_VULNS_TO_LLM = 60          # elenco compatto di tutte le vulnerabilità riportate
 MAX_DESCRIPTIONS = 25          # solo le più gravi hanno anche la descrizione (serve a spiegarle bene)
 MAX_OUTPUT_TOKENS = 8192
 PROMPTS_DIR = Path(os.environ.get("PROMPTS_DIR") or Path(__file__).resolve().parent.parent / "prompts")
+DEFAULT_PERSPECTIVE = "consumer"
+PERSPECTIVE_RE = re.compile(r"^[a-z0-9_-]+$")   # il nome diventa parte del nome file del prompt
 RISK_LEVELS = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
 VERDICTS = ("FIX_NOW", "FIX_SOON", "MONITOR", "IGNORABLE")
 SEV_COLORS = {"CRITICAL": "#b71c1c", "HIGH": "#e65100", "MEDIUM": "#f9a825",
@@ -53,6 +56,8 @@ I18N = {
         col_fix="How to fix", col_level="Level", col_code="Code",
         misconf_title="Build misconfigurations (Trivy)", dockle_title="Best-practice checks (Dockle, CIS Docker)",
         secrets_summary="Secrets found: {n}",
+        perspective_label="Perspective",
+        perspectives=dict(consumer="Deployer (public image)", maintainer="Maintainer (own image)"),
     ),
     "es": dict(
         lang_name="Spanish", report_title="Informe de seguridad", scanned="Escaneo", filter_label="Filtro",
@@ -81,6 +86,8 @@ I18N = {
         misconf_title="Errores de configuración de la imagen (Trivy)",
         dockle_title="Buenas prácticas (Dockle, CIS Docker)",
         secrets_summary="Secretos encontrados: {n}",
+        perspective_label="Perspectiva",
+        perspectives=dict(consumer="Despliegue (imagen pública)", maintainer="Mantenedor (imagen propia)"),
     ),
     "it": dict(
         lang_name="Italian", report_title="Report di sicurezza", scanned="Scansione", filter_label="Filtro",
@@ -109,6 +116,8 @@ I18N = {
         misconf_title="Errori di configurazione della build (Trivy)",
         dockle_title="Buone pratiche (Dockle, CIS Docker)",
         secrets_summary="Segreti trovati: {n}",
+        perspective_label="Prospettiva",
+        perspectives=dict(consumer="Chi la deploya (immagine pubblica)", maintainer="Maintainer (immagine propria)"),
     ),
 }
 
@@ -125,10 +134,21 @@ def read_prompt(name):
         raise LLMError(f"prompt file not found: {PROMPTS_DIR / name}")
 
 
-def render_prompts(lang, data_json):
-    """Sostituisce {{LANGUAGE}} e {{DATA}}. DATA per ultimo, così il suo contenuto non viene reinterpretato."""
-    system = read_prompt("system.md").replace("{{LANGUAGE}}", I18N[lang]["lang_name"])
-    user = read_prompt("user.md").replace("{{LANGUAGE}}", I18N[lang]["lang_name"])
+def render_prompts(lang, data_json, perspective=DEFAULT_PERSPECTIVE):
+    """Compone i prompt. Segnaposto: {{LANGUAGE}}, {{PERSPECTIVE}}, {{PERSPECTIVE_GUIDANCE}}, {{DATA}}.
+    DATA per ultimo, così il suo contenuto non viene reinterpretato."""
+    if not PERSPECTIVE_RE.fullmatch(perspective or ""):
+        raise LLMError("invalid perspective name")
+    guidance = read_prompt(f"perspective_{perspective}.md").strip()
+    language = I18N[lang]["lang_name"]
+
+    def fill(text):
+        return (text.replace("{{LANGUAGE}}", language)
+                    .replace("{{PERSPECTIVE_GUIDANCE}}", guidance)
+                    .replace("{{PERSPECTIVE}}", perspective))
+
+    system = fill(read_prompt("system.md"))
+    user = fill(read_prompt("user.md"))
     if "{{DATA}}" not in user:
         raise LLMError("prompts/user.md must contain the {{DATA}} placeholder")
     # impedisce che testo nei dati chiuda il blocco <scan_data> (prompt injection)
@@ -231,14 +251,18 @@ def normalize_ai(ai):
             "notes": _list(ai.get("notes"), 10, 600)}
 
 
-def call_llm(data, lang):
+def call_llm(data, lang, perspective=DEFAULT_PERSPECTIVE):
     import requests  # import locale: l'error report funziona anche senza la libreria
 
     key = os.environ.get("LLM_API_KEY")
     if not key:
         raise LLMError("LLM_API_KEY not set")
     model = os.environ.get("LLM_MODEL") or DEFAULT_MODEL
-    system, user = render_prompts(lang, json.dumps(build_payload(data), ensure_ascii=False))
+    api_url = os.environ.get("LLM_API_URL") or DEFAULT_API_URL
+    if not api_url.startswith(("https://", "http://")):
+        raise LLMError("LLM_API_URL must start with https:// (or http://)")
+    url = api_url.replace("{model}", model)
+    system, user = render_prompts(lang, json.dumps(build_payload(data), ensure_ascii=False), perspective)
     body = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user}]}],
@@ -248,7 +272,7 @@ def call_llm(data, lang):
     resp = None
     for attempt in range(3):  # il free tier ha rate limit: riprova su 429/5xx e su errori di rete
         try:
-            resp = requests.post(API_URL.format(model=model),
+            resp = requests.post(url,
                                  headers={"x-goog-api-key": key, "content-type": "application/json"},
                                  json=body, timeout=180)
         except requests.RequestException as e:
@@ -404,7 +428,7 @@ def render_dockle(data, t):
             f'{table([t["col_level"], t["col_code"], t["col_title"], t["col_message"]], rows)}</details>')
 
 
-def render_html(data, ai, lang, reason=""):
+def render_html(data, ai, lang, reason="", perspective=DEFAULT_PERSPECTIVE):
     t, m = I18N[lang], data["meta"]
     fixable = m.get("totals_fixable")
 
@@ -426,11 +450,12 @@ def render_html(data, ai, lang, reason=""):
             f'<td>{esc(v.get("installed"))}</td><td>{esc(v.get("fixed")) or "—"}</td>'
             f'<td>{esc(v.get("title") or v.get("description"))}</td></tr>')
     f, os_info = m["filters"], m.get("os") or {}
+    persp = t["perspectives"].get(perspective, perspective)
     vuln_table = table([t["sev"], "CVE", t["pkg"], t["origin"], t["installed"], t["fix"], t["desc"]],
                        rows or [f'<tr><td colspan="7">{t["none_found"]}</td></tr>'])
     body = f"""<h1>{esc(m['image'])}</h1>
 <p class="muted">{t['scanned']}: {esc(m['scanned_at'])} · OS: {esc(os_info.get('Family', ''))} {esc(os_info.get('Name', ''))}
- · {t['filter_label']}: ≥ {esc(t['risk_levels'].get(f['min_severity'], f['min_severity']))}{', ' + t['only_fixed'] if f['only_fixed'] else ''}</p>
+ · {t['filter_label']}: ≥ {esc(t['risk_levels'].get(f['min_severity'], f['min_severity']))}{', ' + t['only_fixed'] if f['only_fixed'] else ''} · {t['perspective_label']}: {esc(persp)}</p>
 <p>{badges}</p>
 <p class="muted">{t['badges_note']}</p>
 {render_secrets(data, t)}
@@ -464,6 +489,8 @@ def main():
     ap.add_argument("--output", required=True)
     ap.add_argument("--summary", help="Path del GITHUB_STEP_SUMMARY (opzionale)")
     ap.add_argument("--lang", default="en")
+    ap.add_argument("--perspective", default=DEFAULT_PERSPECTIVE,
+                    help="consumer (deploys a public image) | maintainer (owns the image) | nome di un file prompts/perspective_<nome>.md")
     ap.add_argument("--error-stage", choices=["trivy", "filter", "report"],
                     help="Genera un report di errore invece del report normale")
     ap.add_argument("--image", default="unknown", help="Usato solo con --error-stage")
@@ -489,7 +516,7 @@ def main():
         or (data.get("dockle") or {}).get("findings")
     if has_content:
         try:
-            ai = call_llm(data, lang)
+            ai = call_llm(data, lang, args.perspective)
         except LLMError as e:           # errore previsto: il report esce comunque
             reason = str(e)
             print(f"::warning::LLM: {reason}")
@@ -498,7 +525,7 @@ def main():
             print(f"::warning::LLM: {reason}")
 
     with open(args.output, "w", encoding="utf-8") as f:
-        f.write(render_html(data, ai, lang, reason))
+        f.write(render_html(data, ai, lang, reason, args.perspective))
 
     m = data["meta"]
     out = f"### {t['summary_scan']} {m['image']}\n\n"
