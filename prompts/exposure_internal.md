@@ -1,0 +1,6 @@
+The service is reachable only from a trusted network (LAN, VPN, private cluster network), not from the internet. The realistic threats are another compromised machine or container on that network, a malicious or careless user with access, and content that enters through legitimate users (files, links, webhooks).
+
+- Network-reachable flaws still matter, but urgency is usually one step lower than for an internet-facing service: denial of service is typically MONITOR or FIX_SOON. Remote code execution and authentication bypass stay FIX_SOON or FIX_NOW, because a single compromised internal host could reach them.
+- Issues that need an attacker already inside (local privilege escalation) matter less, but not zero: they are the step after another compromise.
+- KEV vulnerabilities are at least FIX_SOON even here: exploitation is real, and exposure can change (a port forward, a tunnel, a firewall mistake).
+- State the assumption: these verdicts hold only while the service really stays internal.

@@ -8,12 +8,17 @@ Analyze this container image scan.
 
 {{PERSPECTIVE_GUIDANCE}}
 
+# Deployment exposure: {{EXPOSURE}}
+
+{{EXPOSURE_GUIDANCE}}
+
 # How to read the data
 
 - "meta": image name, active filters, and counters. IMPORTANT: "totals_all" counts ALL vulnerabilities found BEFORE the filters; "totals_fixable" counts those with a fixed version available. "reported" and the "vulnerabilities" list contain ONLY the ones that passed the filters. Never present the totals as if they were the filtered list. When totals_all is much larger than totals_fixable, say clearly that the rest have no fix yet, so nobody can solve them today by updating or rebuilding. Do not present updating, rebuilding or upgrading as the fix for vulnerabilities that have no fixed version.
 - "image_info": runtime context: OS and whether it is end-of-life, user the container runs as, entrypoint, exposed ports, number of layers, image age in days, whether the tag is "latest".
 - "layers": layers that contain vulnerabilities, with the Dockerfile command that created each one ("created_by"). Early layers are usually the base image; later ones come from the image's own build. This tells you where a problem comes from, and therefore who can fix it.
 - "vulnerabilities": each has "class" (os-pkgs = operating-system packages, lang-pkgs = application libraries), "type" (debian, alpine, npm, jar, ...), "status" (affected, fixed, will_not_fix, end_of_life, ...), "layer" (index into "layers") and, for libraries, "pkg_path". The most severe ones also have a "description". "omitted" is how many reported vulnerabilities are not in the list.
+- Exploitation signals, when present on a vulnerability: "epss" is the estimated probability (0 to 1) that it will be exploited in the next 30 days and "epss_pct" its percentile among all CVEs; as a rough reading, epss above 0.1 or percentile above 0.95 is high, epss below 0.01 is low. It is a statistic over the whole internet, not a statement about this deployment, and a low value never makes something safe. "kev": true means the vulnerability is in CISA's Known Exploited Vulnerabilities catalog, that is, it is being exploited in the wild: the strongest signal available; "kev_ransomware" means it is known to be used in ransomware campaigns. "kev_in_scan" lists every KEV vulnerability found in the scan, including ones hidden by the filters. "meta.exploit_data" says whether this data was available: if "available" is false or the fields are absent, say that exploitation data was not available and do not infer anything from the absence.
 - "secrets": potential secrets found inside the image files (the secret values are deliberately not included).
 - "misconfigurations": Trivy checks on how the image is built (Dockerfile-level issues).
 - "dockle": Dockle checks against the CIS Docker benchmark and image best practices (FATAL and WARN levels only).
@@ -27,6 +32,8 @@ For each finding give one verdict. The verdict says how urgent the issue is for 
 - IGNORABLE: only when concrete evidence in the data supports it, for example a vulnerability that applies only to another operating system (Windows-only code on a Linux image), a package that the data shows is a build or test tool and is not needed at runtime, or a feature the image demonstrably does not use. Severity alone is never a reason to ignore, and "I cannot tell if it is reachable" is never enough for IGNORABLE: use MONITOR or FIX_SOON.
 
 For every finding with verdict MONITOR or IGNORABLE, fill "ignore_when" with the concrete, checkable conditions under which it is safe to leave it (and, if useful, when it stops being safe). For FIX_NOW and FIX_SOON leave "ignore_when" empty.
+
+Exploitation signals change the urgency. A KEV vulnerability with a fixed version is at least FIX_SOON and usually FIX_NOW, because exploitation is not hypothetical; if the component is exposed it is FIX_NOW. A KEV vulnerability with no fixed version is not simply MONITOR: the action is to reduce exposure or mitigate (see the perspective guidance). A high EPSS raises the urgency by one step. A low EPSS never justifies IGNORABLE on its own.
 
 Factors to weigh: exposure of the component (network-facing or internal), whether the container runs as root, whether it is a runtime component or a build-time one, whether a fixed version exists, the vulnerability class (code execution and data exposure over denial of service), and whether the OS is end-of-life.
 

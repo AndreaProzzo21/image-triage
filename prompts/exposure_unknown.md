@@ -1,0 +1,3 @@
+You do not know how the service is reachable (from the internet, or only from inside a trusted LAN or VPN). Do not assume either.
+
+Where exposure decides the outcome, say how the verdict changes, in one short sentence. For example: "if this service is reachable from the internet treat it as FIX_NOW; if it is only reachable inside your network, FIX_SOON". Keep these conditional statements limited to the findings where exposure really makes the difference, and do not repeat them for every finding.
