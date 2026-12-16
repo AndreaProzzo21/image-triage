@@ -31,6 +31,13 @@ workflow_dispatch ──► Trivy (+ Dockle) ──► filter_trivy.py ──►
  image, tag, ...        raw JSON            compact JSON        EPSS + KEV          LLM + HTML           (artifact)
 ```
 
+## Sample reports
+
+You can open two example HTML reports directly in your browser:
+
+- [Single image scan report](https://AndreaProzzo21.github.io/image-triage/report.html)
+- [Tag comparison report](https://AndreaProzzo21.github.io/image-triage/compare.html)
+
 ## Quick start
 
 1. **Fork or clone** this repository to your own GitHub account.
