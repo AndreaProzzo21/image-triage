@@ -16,12 +16,24 @@ from pathlib import Path
 # Endpoint configurabile con la variabile d'ambiente LLM_API_URL; "{model}" viene sostituito col nome del modello
 DEFAULT_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
-MAX_VULNS_TO_LLM = 60          # elenco compatto di tutte le vulnerabilità riportate
-MAX_DESCRIPTIONS = 25          # solo le più gravi hanno anche la descrizione (serve a spiegarle bene)
-MAX_OUTPUT_TOKENS = 8192
+
+def _env_int(name, default):
+    """Intero da variabile d'ambiente; vuoto, non numerico o < 1 => default."""
+    try:
+        v = int(os.environ.get(name, ""))
+        return v if v >= 1 else default
+    except ValueError:
+        return default
+
+
+# Budget dei dati inviati all'LLM; regolabili con le variabili LLM_MAX_* (vedi README)
+MAX_VULNS_TO_LLM = _env_int("LLM_MAX_VULNS", 60)               # elenco compatto delle vulnerabilità riportate
+MAX_DESCRIPTIONS = _env_int("LLM_MAX_DESCRIPTIONS", 25)        # solo le più gravi hanno anche la descrizione
+MAX_OUTPUT_TOKENS = _env_int("LLM_MAX_OUTPUT_TOKENS", 8192)
 PROMPTS_DIR = Path(os.environ.get("PROMPTS_DIR") or Path(__file__).resolve().parent.parent / "prompts")
 DEFAULT_PERSPECTIVE = "consumer"
-PERSPECTIVE_RE = re.compile(r"^[a-z0-9_-]+$")   # il nome diventa parte del nome file del prompt
+DEFAULT_EXPOSURE = "unknown"
+NAME_RE = re.compile(r"^[a-z0-9_-]+$")   # perspective/exposure diventano parte del nome file del prompt
 RISK_LEVELS = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
 VERDICTS = ("FIX_NOW", "FIX_SOON", "MONITOR", "IGNORABLE")
 SEV_COLORS = {"CRITICAL": "#b71c1c", "HIGH": "#e65100", "MEDIUM": "#f9a825",
@@ -44,7 +56,7 @@ I18N = {
         badges_note="Counts refer to the whole scan, before filters; in brackets, how many have a fix available.",
         summary_artifact="The full HTML report is in the run artifacts.",
         err_title="Scan failed", err_logs="Open the workflow run",
-        err_stage=dict(trivy="Trivy scan", filter="Data filtering", report="Report generation"),
+        err_stage=dict(trivy="Trivy scan", filter="Data filtering", diff="Scan comparison", report="Report generation"),
         err_body="The step “{stage}” failed. No scan results are available: check the workflow logs for details.",
         findings_title="Main findings explained", f_what="What it is", f_exploit="How it could be exploited",
         f_why="Why this verdict", f_ignore="Can be ignored when", f_action="What to do",
@@ -58,6 +70,13 @@ I18N = {
         secrets_summary="Secrets found: {n}",
         perspective_label="Perspective",
         perspectives=dict(consumer="Deployer (public image)", maintainer="Maintainer (own image)"),
+        exposure_label="Exposure",
+        exposures=dict(internet="Internet-facing", internal="Internal network only", unknown="Unknown"),
+        exploit_col="Exploitation", ransomware="ransomware",
+        exploit_note="Exploitation: EPSS is the estimated probability of exploitation in the next 30 days (FIRST.org); KEV means listed in CISA's Known Exploited Vulnerabilities catalog (exploited in the wild).",
+        kev_banner="⚠️ {n} vulnerability(ies) in this image are in CISA's Known Exploited Vulnerabilities catalog",
+        kev_help="These are known to be exploited in the wild. The list includes vulnerabilities hidden by your filters.",
+        kev_filtered_out="hidden by filters",
     ),
     "es": dict(
         lang_name="Spanish", report_title="Informe de seguridad", scanned="Escaneo", filter_label="Filtro",
@@ -73,7 +92,7 @@ I18N = {
         badges_note="Los recuentos se refieren a todo el escaneo, antes de filtrar; entre paréntesis, cuántas tienen corrección disponible.",
         summary_artifact="El informe HTML completo está en los artefactos de la ejecución.",
         err_title="Escaneo fallido", err_logs="Abrir la ejecución del workflow",
-        err_stage=dict(trivy="Escaneo con Trivy", filter="Filtrado de datos", report="Generación del informe"),
+        err_stage=dict(trivy="Escaneo con Trivy", filter="Filtrado de datos", diff="Comparación de escaneos", report="Generación del informe"),
         err_body="El paso «{stage}» ha fallado. No hay resultados del escaneo: revisa los logs del workflow para más detalles.",
         findings_title="Principales hallazgos explicados", f_what="Qué es", f_exploit="Cómo podría explotarse",
         f_why="Por qué este veredicto", f_ignore="Se puede ignorar cuando", f_action="Qué hacer",
@@ -88,6 +107,13 @@ I18N = {
         secrets_summary="Secretos encontrados: {n}",
         perspective_label="Perspectiva",
         perspectives=dict(consumer="Despliegue (imagen pública)", maintainer="Mantenedor (imagen propia)"),
+        exposure_label="Exposición",
+        exposures=dict(internet="Expuesto a internet", internal="Solo red interna", unknown="Desconocida"),
+        exploit_col="Explotación", ransomware="ransomware",
+        exploit_note="Explotación: EPSS es la probabilidad estimada de explotación en los próximos 30 días (FIRST.org); KEV significa que figura en el catálogo de vulnerabilidades explotadas conocidas de CISA (explotada en la práctica).",
+        kev_banner="⚠️ {n} vulnerabilidad(es) de esta imagen figuran en el catálogo KEV de CISA (vulnerabilidades explotadas conocidas)",
+        kev_help="Se sabe que se explotan en la práctica. La lista incluye vulnerabilidades ocultas por tus filtros.",
+        kev_filtered_out="oculta por los filtros",
     ),
     "it": dict(
         lang_name="Italian", report_title="Report di sicurezza", scanned="Scansione", filter_label="Filtro",
@@ -103,7 +129,7 @@ I18N = {
         badges_note="I conteggi si riferiscono all'intera scansione, prima dei filtri; tra parentesi quante hanno un fix disponibile.",
         summary_artifact="Il report HTML completo è negli artifact del run.",
         err_title="Scansione fallita", err_logs="Apri il run del workflow",
-        err_stage=dict(trivy="Scansione Trivy", filter="Filtraggio dati", report="Generazione report"),
+        err_stage=dict(trivy="Scansione Trivy", filter="Filtraggio dati", diff="Confronto scansioni", report="Generazione report"),
         err_body="Lo step «{stage}» è fallito. Non ci sono risultati di scansione: controlla i log del workflow per i dettagli.",
         findings_title="Principali problemi spiegati", f_what="Cos'è", f_exploit="Come potrebbe essere sfruttata",
         f_why="Perché questo verdetto", f_ignore="Si può ignorare quando", f_action="Cosa fare",
@@ -118,6 +144,13 @@ I18N = {
         secrets_summary="Segreti trovati: {n}",
         perspective_label="Prospettiva",
         perspectives=dict(consumer="Chi la deploya (immagine pubblica)", maintainer="Maintainer (immagine propria)"),
+        exposure_label="Esposizione",
+        exposures=dict(internet="Esposto a internet", internal="Solo rete interna", unknown="Non nota"),
+        exploit_col="Sfruttamento", ransomware="ransomware",
+        exploit_note="Sfruttamento: EPSS è la probabilità stimata di sfruttamento nei prossimi 30 giorni (FIRST.org); KEV significa presente nel catalogo CISA delle vulnerabilità sfruttate note (sfruttata nella realtà).",
+        kev_banner="⚠️ {n} vulnerabilità di questa immagine sono nel catalogo KEV di CISA (vulnerabilità sfruttate note)",
+        kev_help="Si sa che vengono sfruttate nella realtà. L'elenco include anche vulnerabilità nascoste dai tuoi filtri.",
+        kev_filtered_out="nascosta dai filtri",
     ),
 }
 
@@ -134,33 +167,38 @@ def read_prompt(name):
         raise LLMError(f"prompt file not found: {PROMPTS_DIR / name}")
 
 
-def render_prompts(lang, data_json, perspective=DEFAULT_PERSPECTIVE):
-    """Compone i prompt. Segnaposto: {{LANGUAGE}}, {{PERSPECTIVE}}, {{PERSPECTIVE_GUIDANCE}}, {{DATA}}.
-    DATA per ultimo, così il suo contenuto non viene reinterpretato."""
-    if not PERSPECTIVE_RE.fullmatch(perspective or ""):
-        raise LLMError("invalid perspective name")
-    guidance = read_prompt(f"perspective_{perspective}.md").strip()
+def render_prompts(lang, data_json, perspective=DEFAULT_PERSPECTIVE, exposure=DEFAULT_EXPOSURE, user_file="user.md"):
+    """Compone i prompt. Segnaposto: {{LANGUAGE}}, {{PERSPECTIVE}}, {{PERSPECTIVE_GUIDANCE}},
+    {{EXPOSURE}}, {{EXPOSURE_GUIDANCE}}, {{DATA}}. DATA per ultimo, così il suo contenuto non viene reinterpretato."""
+    for label, value in (("perspective", perspective), ("exposure", exposure)):
+        if not NAME_RE.fullmatch(value or ""):
+            raise LLMError(f"invalid {label} name")
+    p_guidance = read_prompt(f"perspective_{perspective}.md").strip()
+    e_guidance = read_prompt(f"exposure_{exposure}.md").strip()
     language = I18N[lang]["lang_name"]
 
     def fill(text):
         return (text.replace("{{LANGUAGE}}", language)
-                    .replace("{{PERSPECTIVE_GUIDANCE}}", guidance)
-                    .replace("{{PERSPECTIVE}}", perspective))
+                    .replace("{{PERSPECTIVE_GUIDANCE}}", p_guidance)
+                    .replace("{{PERSPECTIVE}}", perspective)
+                    .replace("{{EXPOSURE_GUIDANCE}}", e_guidance)
+                    .replace("{{EXPOSURE}}", exposure))
 
     system = fill(read_prompt("system.md"))
-    user = fill(read_prompt("user.md"))
+    user = fill(read_prompt(user_file))
     if "{{DATA}}" not in user:
-        raise LLMError("prompts/user.md must contain the {{DATA}} placeholder")
+        raise LLMError(f"prompts/{user_file} must contain the {{{{DATA}}}} placeholder")
     # impedisce che testo nei dati chiuda il blocco <scan_data> (prompt injection)
     safe = data_json.replace("</", "<\\/")
     return system, user.replace("{{DATA}}", safe)
 
 
 def build_payload(data):
-    keep = ("id", "pkg", "installed", "fixed", "severity", "title", "class", "type", "status", "layer", "pkg_path")
+    keep = ("id", "pkg", "installed", "fixed", "severity", "title", "class", "type", "status", "layer", "pkg_path",
+            "epss", "epss_pct", "kev", "kev_ransomware")
     vulns = data["vulnerabilities"]
     meta = {k: data["meta"].get(k) for k in
-            ("image", "filters", "totals_all", "totals_fixable", "totals_by_class", "reported")}
+            ("image", "filters", "totals_all", "totals_fixable", "totals_by_class", "reported", "exploit_data")}
     items = []
     for i, v in enumerate(vulns[:MAX_VULNS_TO_LLM]):
         item = {k: v.get(k) for k in keep if v.get(k) not in (None, "")}
@@ -174,6 +212,7 @@ def build_payload(data):
         "layers": data.get("layers", []),
         "vulnerabilities": items,
         "omitted": max(0, len(vulns) - MAX_VULNS_TO_LLM),
+        "kev_in_scan": data.get("kev_in_scan", [])[:20],
         "secrets": data.get("secrets", [])[:20],
         "misconfigurations": [{k: m.get(k) for k in ("id", "title", "severity", "message")}
                               for m in data.get("misconfigurations", [])[:15]],
@@ -251,7 +290,8 @@ def normalize_ai(ai):
             "notes": _list(ai.get("notes"), 10, 600)}
 
 
-def call_llm(data, lang, perspective=DEFAULT_PERSPECTIVE):
+def llm_request(system, user, normalizer):
+    """Trasporto verso l'LLM (retry, errori chiari, JSON) con normalizzazione a carico del chiamante."""
     import requests  # import locale: l'error report funziona anche senza la libreria
 
     key = os.environ.get("LLM_API_KEY")
@@ -262,7 +302,6 @@ def call_llm(data, lang, perspective=DEFAULT_PERSPECTIVE):
     if not api_url.startswith(("https://", "http://")):
         raise LLMError("LLM_API_URL must start with https:// (or http://)")
     url = api_url.replace("{model}", model)
-    system, user = render_prompts(lang, json.dumps(build_payload(data), ensure_ascii=False), perspective)
     body = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user}]}],
@@ -272,8 +311,7 @@ def call_llm(data, lang, perspective=DEFAULT_PERSPECTIVE):
     resp = None
     for attempt in range(3):  # il free tier ha rate limit: riprova su 429/5xx e su errori di rete
         try:
-            resp = requests.post(url,
-                                 headers={"x-goog-api-key": key, "content-type": "application/json"},
+            resp = requests.post(url, headers={"x-goog-api-key": key, "content-type": "application/json"},
                                  json=body, timeout=180)
         except requests.RequestException as e:
             if attempt == 2:
@@ -296,9 +334,14 @@ def call_llm(data, lang, perspective=DEFAULT_PERSPECTIVE):
     text = extract_text(resp.json())
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
     try:
-        return normalize_ai(json.loads(text))
+        return normalizer(json.loads(text))
     except json.JSONDecodeError:
         raise LLMError("response is not valid JSON")
+
+
+def call_llm(data, lang, perspective=DEFAULT_PERSPECTIVE, exposure=DEFAULT_EXPOSURE):
+    system, user = render_prompts(lang, json.dumps(build_payload(data), ensure_ascii=False), perspective, exposure)
+    return llm_request(system, user, normalize_ai)
 
 
 # --------------------------------------------------------------------------- HTML
@@ -390,6 +433,43 @@ def table(headers, rows):
     return f'<div class="wrap"><table><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
 
 
+def fmt_epss(v):
+    e = v.get("epss")
+    if e is None:
+        return ""
+    pct = v.get("epss_pct")
+    title = f' title="percentile {pct * 100:.1f}"' if pct is not None else ""
+    return f"<span{title}>{e * 100:.1f}%</span>"
+
+
+def kev_flag(v, t):
+    if not v.get("kev"):
+        return ""
+    extra = " " + badge(t["ransomware"], "#6a1b9a") if v.get("kev_ransomware") else ""
+    return badge("KEV", "#b71c1c") + extra
+
+
+def exploit_cell(v, t):
+    return f"<td>{kev_flag(v, t)} {fmt_epss(v)}</td>"
+
+
+def render_kev(data, t):
+    items = data.get("kev_in_scan") or []
+    if not items:
+        return ""
+    rows = []
+    for k in items:
+        sev = k.get("severity", "UNKNOWN")
+        hidden = "" if k.get("in_report") else f' <span class="muted">({esc(t["kev_filtered_out"])})</span>'
+        extra = " " + badge(t["ransomware"], "#6a1b9a") if k.get("ransomware") else ""
+        rows.append(f'<tr><td>{badge(t["risk_levels"].get(sev, sev), SEV_COLORS.get(sev, "#616161"))}</td>'
+                    f'<td>{esc(k.get("id"))}{hidden}{extra}</td><td>{esc(k.get("pkg"))}</td>'
+                    f'<td>{esc(k.get("installed"))}</td><td>{esc(k.get("fixed")) or "—"}</td></tr>')
+    return (f'<div class="ai err"><h2>{esc(t["kev_banner"].format(n=len(items)))}</h2>'
+            f'<p>{esc(t["kev_help"])}</p>'
+            f'{table([t["sev"], "CVE", t["pkg"], t["installed"], t["fix"]], rows)}</div>')
+
+
 def render_secrets(data, t):
     secrets = data.get("secrets") or []
     if not secrets:
@@ -428,7 +508,7 @@ def render_dockle(data, t):
             f'{table([t["col_level"], t["col_code"], t["col_title"], t["col_message"]], rows)}</details>')
 
 
-def render_html(data, ai, lang, reason="", perspective=DEFAULT_PERSPECTIVE):
+def render_html(data, ai, lang, reason="", perspective=DEFAULT_PERSPECTIVE, exposure=DEFAULT_EXPOSURE):
     t, m = I18N[lang], data["meta"]
     fixable = m.get("totals_fixable")
 
@@ -439,6 +519,7 @@ def render_html(data, ai, lang, reason="", perspective=DEFAULT_PERSPECTIVE):
         f'<span class="badge" style="background:{SEV_COLORS[s]}">{t["risk_levels"][s]}: {m["totals_all"].get(s, 0)}{fx(s)}</span>'
         for s in RISK_LEVELS)
     origin = {"os-pkgs": t["os_short"], "lang-pkgs": t["lib_short"]}
+    has_exploit = bool((m.get("exploit_data") or {}).get("available"))
     rows = []
     for v in data["vulnerabilities"]:
         url = safe_url(v.get("url"))
@@ -448,16 +529,20 @@ def render_html(data, ai, lang, reason="", perspective=DEFAULT_PERSPECTIVE):
             f'<tr><td>{badge(t["risk_levels"].get(sev, sev), SEV_COLORS.get(sev, "#616161"))}</td><td>{cve}</td>'
             f'<td>{esc(v.get("pkg"))}</td><td>{esc(origin.get(v.get("class"), v.get("class") or ""))}</td>'
             f'<td>{esc(v.get("installed"))}</td><td>{esc(v.get("fixed")) or "—"}</td>'
+            f'{exploit_cell(v, t) if has_exploit else ""}'
             f'<td>{esc(v.get("title") or v.get("description"))}</td></tr>')
     f, os_info = m["filters"], m.get("os") or {}
     persp = t["perspectives"].get(perspective, perspective)
-    vuln_table = table([t["sev"], "CVE", t["pkg"], t["origin"], t["installed"], t["fix"], t["desc"]],
-                       rows or [f'<tr><td colspan="7">{t["none_found"]}</td></tr>'])
+    expo = t["exposures"].get(exposure, exposure)
+    headers = [t["sev"], "CVE", t["pkg"], t["origin"], t["installed"], t["fix"]] \
+        + ([t["exploit_col"]] if has_exploit else []) + [t["desc"]]
+    vuln_table = table(headers, rows or [f'<tr><td colspan="{len(headers)}">{t["none_found"]}</td></tr>'])
     body = f"""<h1>{esc(m['image'])}</h1>
 <p class="muted">{t['scanned']}: {esc(m['scanned_at'])} · OS: {esc(os_info.get('Family', ''))} {esc(os_info.get('Name', ''))}
- · {t['filter_label']}: ≥ {esc(t['risk_levels'].get(f['min_severity'], f['min_severity']))}{', ' + t['only_fixed'] if f['only_fixed'] else ''} · {t['perspective_label']}: {esc(persp)}</p>
+ · {t['filter_label']}: ≥ {esc(t['risk_levels'].get(f['min_severity'], f['min_severity']))}{', ' + t['only_fixed'] if f['only_fixed'] else ''} · {t['perspective_label']}: {esc(persp)} · {t['exposure_label']}: {esc(expo)}</p>
 <p>{badges}</p>
-<p class="muted">{t['badges_note']}</p>
+<p class="muted">{t['badges_note']}{' ' + t['exploit_note'] if has_exploit else ''}</p>
+{render_kev(data, t)}
 {render_secrets(data, t)}
 {render_ai(ai, t, reason)}
 <h2>{t['vulns']} ({m['reported']})</h2>
@@ -491,7 +576,9 @@ def main():
     ap.add_argument("--lang", default="en")
     ap.add_argument("--perspective", default=DEFAULT_PERSPECTIVE,
                     help="consumer (deploys a public image) | maintainer (owns the image) | nome di un file prompts/perspective_<nome>.md")
-    ap.add_argument("--error-stage", choices=["trivy", "filter", "report"],
+    ap.add_argument("--exposure", default=DEFAULT_EXPOSURE,
+                    help="internet | internal | unknown | nome di un file prompts/exposure_<nome>.md")
+    ap.add_argument("--error-stage", choices=["trivy", "filter", "diff", "report"],
                     help="Genera un report di errore invece del report normale")
     ap.add_argument("--image", default="unknown", help="Usato solo con --error-stage")
     args = ap.parse_args()
@@ -516,7 +603,7 @@ def main():
         or (data.get("dockle") or {}).get("findings")
     if has_content:
         try:
-            ai = call_llm(data, lang, args.perspective)
+            ai = call_llm(data, lang, args.perspective, args.exposure)
         except LLMError as e:           # errore previsto: il report esce comunque
             reason = str(e)
             print(f"::warning::LLM: {reason}")
@@ -525,7 +612,7 @@ def main():
             print(f"::warning::LLM: {reason}")
 
     with open(args.output, "w", encoding="utf-8") as f:
-        f.write(render_html(data, ai, lang, reason, args.perspective))
+        f.write(render_html(data, ai, lang, reason, args.perspective, args.exposure))
 
     m = data["meta"]
     out = f"### {t['summary_scan']} {m['image']}\n\n"
