@@ -24,6 +24,12 @@ on:
         default: "consumer"
         type: choice
         options: [consumer, maintainer]
+      exposure:
+        description: "Come è raggiungibile il servizio (cambia l'urgenza dei verdetti)"
+        required: true
+        default: "unknown"
+        type: choice
+        options: [unknown, internet, internal]
       min_severity:
         description: "Severità minima da includere nel report"
         required: true
@@ -54,6 +60,7 @@ jobs:
       TAG: ${{ inputs.tag }}
       LANGUAGE: ${{ inputs.language }}
       PERSPECTIVE: ${{ inputs.perspective }}
+      EXPOSURE: ${{ inputs.exposure }}
       MIN_SEVERITY: ${{ inputs.min_severity }}
       ONLY_FIXED: ${{ inputs.only_fixed }}
       RUN_DOCKLE: ${{ inputs.run_dockle }}
@@ -126,18 +133,31 @@ jobs:
             --only-fixed "$ONLY_FIXED" \
             "${ARGS[@]}"
 
+      # Dati di sfruttabilità gratuiti (EPSS di FIRST.org + catalogo CISA KEV). Non bloccante:
+      # se le API non rispondono il report esce identico, senza queste colonne.
+      # Per disattivarlo: variabile del repo EXPLOIT_DATA = false
+      - name: Exploitability data (EPSS + CISA KEV)
+        id: exploit
+        if: vars.EXPLOIT_DATA != 'false'
+        continue-on-error: true
+        run: python scripts/exploit_data.py --input filtered.json --raw trivy-raw.json
+
       - name: Generate report (LLM + HTML)
         id: report
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: ${{ vars.LLM_MODEL || 'gemini-3.5-flash-lite' }}
           LLM_API_URL: ${{ vars.LLM_API_URL }}   # opzionale: se vuota si usa l'endpoint Gemini di default
+          LLM_MAX_VULNS: ${{ vars.LLM_MAX_VULNS }}
+          LLM_MAX_DESCRIPTIONS: ${{ vars.LLM_MAX_DESCRIPTIONS }}
+          LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
         run: |
           python scripts/generate_report.py \
             --input filtered.json \
             --output report.html \
             --lang "$LANGUAGE" \
             --perspective "$PERSPECTIVE" \
+            --exposure "$EXPOSURE" \
             --summary "$GITHUB_STEP_SUMMARY"
 
       # Se uno step sopra fallisce, produce comunque un report.html che spiega dove si è rotto
