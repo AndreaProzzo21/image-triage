@@ -1,0 +1,195 @@
+name: Compare image tags (Trivy + LLM report)
+
+# Confronta due tag della stessa immagine: cosa migliora, cosa peggiora, cosa resta uguale.
+# Le due scansioni girano IN PARALLELO (due runner); il diff è deterministico e l'LLM viene chiamato una volta sola.
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Nome immagine (es. nginx, library/nginx, ghcr.io/org/app)"
+        required: true
+        type: string
+      from_tag:
+        description: "Tag attuale (quello che usi o pubblichi oggi)"
+        required: true
+        type: string
+      to_tag:
+        description: "Tag candidato (quello a cui vorresti passare)"
+        required: true
+        type: string
+      language:
+        description: "Lingua del report"
+        required: true
+        default: "it"
+        type: choice
+        options: [it, en, es]
+      perspective:
+        description: "Prospettiva: consumer = deployo un'immagine pubblica; maintainer = l'immagine è mia"
+        required: true
+        default: "consumer"
+        type: choice
+        options: [consumer, maintainer]
+      exposure:
+        description: "Come è raggiungibile il servizio (cambia l'urgenza dei verdetti)"
+        required: true
+        default: "unknown"
+        type: choice
+        options: [unknown, internet, internal]
+      min_severity:
+        description: "Severità minima mostrata nelle liste (i conteggi includono tutto)"
+        required: true
+        default: "HIGH"
+        type: choice
+        options: [CRITICAL, HIGH, MEDIUM, LOW]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - role: base
+            tag: ${{ inputs.from_tag }}
+          - role: target
+            tag: ${{ inputs.to_tag }}
+    env:
+      IMAGE: ${{ inputs.image }}
+      TAG: ${{ matrix.tag }}
+    steps:
+      - name: Validate inputs
+        run: |
+          if ! [[ "$IMAGE" =~ ^[a-zA-Z0-9._/:-]+$ ]] || ! [[ "$TAG" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "::error::image o tag contengono caratteri non validi"
+            exit 1
+          fi
+          echo "TARGET=${IMAGE}:${TAG}" >> "$GITHUB_ENV"
+
+      # Il confronto riguarda vulnerabilità e segreti: niente misconfig né Dockle, così è più veloce
+      - name: Run Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.TARGET }}
+          format: json
+          output: trivy-raw.json
+          scanners: vuln,secret
+          severity: CRITICAL,HIGH,MEDIUM,LOW
+          vuln-type: os,library
+          exit-code: "0"
+          cache: "true"
+
+      - name: Upload scan
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-${{ matrix.role }}-${{ github.run_id }}
+          path: trivy-raw.json
+          retention-days: 1
+
+  compare:
+    needs: scan
+    if: always()          # se una scansione fallisce, produciamo comunque un report di errore
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      IMAGE: ${{ inputs.image }}
+      FROM_TAG: ${{ inputs.from_tag }}
+      TO_TAG: ${{ inputs.to_tag }}
+      LANGUAGE: ${{ inputs.language }}
+      PERSPECTIVE: ${{ inputs.perspective }}
+      EXPOSURE: ${{ inputs.exposure }}
+      MIN_SEVERITY: ${{ inputs.min_severity }}
+      SCAN_RESULT: ${{ needs.scan.result }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install deps
+        run: pip install -r requirements.txt
+
+      - name: Download base scan
+        if: env.SCAN_RESULT == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: scan-base-${{ github.run_id }}
+          path: scans/base
+
+      - name: Download target scan
+        if: env.SCAN_RESULT == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: scan-target-${{ github.run_id }}
+          path: scans/target
+
+      - name: Diff scans
+        id: diff
+        if: env.SCAN_RESULT == 'success'
+        run: |
+          python scripts/diff_scans.py \
+            --base scans/base/trivy-raw.json \
+            --target scans/target/trivy-raw.json \
+            --image "$IMAGE" --from-tag "$FROM_TAG" --to-tag "$TO_TAG" \
+            --min-severity "$MIN_SEVERITY" \
+            --output diff.json
+
+      # Non bloccante: se le API non rispondono il report esce senza dati di sfruttabilità.
+      # Per disattivarlo: variabile del repo EXPLOIT_DATA = false
+      - name: Exploitability data (EPSS + CISA KEV)
+        if: env.SCAN_RESULT == 'success' && steps.diff.outcome == 'success' && vars.EXPLOIT_DATA != 'false'
+        continue-on-error: true
+        run: python scripts/exploit_data.py --input diff.json
+
+      - name: Generate comparison report (LLM + HTML)
+        id: report
+        if: env.SCAN_RESULT == 'success' && steps.diff.outcome == 'success'
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || 'gemini-3.5-flash-lite' }}
+          LLM_API_URL: ${{ vars.LLM_API_URL }}
+          LLM_MAX_VULNS: ${{ vars.LLM_MAX_VULNS }}
+          LLM_MAX_DESCRIPTIONS: ${{ vars.LLM_MAX_DESCRIPTIONS }}
+          LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
+        run: |
+          python scripts/generate_compare.py \
+            --input diff.json \
+            --output report.html \
+            --lang "$LANGUAGE" \
+            --perspective "$PERSPECTIVE" \
+            --exposure "$EXPOSURE" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      # Se qualcosa si rompe, produce comunque un report.html che spiega dove
+      - name: Error report
+        if: always() && hashFiles('report.html') == ''
+        env:
+          DIFF_OUTCOME: ${{ steps.diff.outcome }}
+        run: |
+          STAGE=report
+          [ "$DIFF_OUTCOME" = "failure" ] && STAGE=diff
+          [ "$SCAN_RESULT" != "success" ] && STAGE=trivy
+          python scripts/generate_report.py \
+            --error-stage "$STAGE" \
+            --image "${IMAGE}: ${FROM_TAG} -> ${TO_TAG}" \
+            --lang "$LANGUAGE" \
+            --output report.html \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compare-report-${{ github.run_id }}
+          path: |
+            report.html
+            diff.json
+          if-no-files-found: warn
+          retention-days: 30
